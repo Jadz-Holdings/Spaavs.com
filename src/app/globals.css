@@ -130,6 +130,20 @@ body {
   background-image: var(--chrome);
 }
 
+.site-header {
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+[data-theme="dark"] .site-header.is-over-light {
+  background: color-mix(in srgb, var(--bg) 96%, transparent);
+}
+
+[data-theme="dark"] .wordmark-on-header img {
+  filter: invert(1) hue-rotate(180deg);
+}
+
 .hero-grid {
   background-image:
     linear-gradient(to right, var(--grid-line) 1px, transparent 1px),

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { SpaavsLogo } from "@/components/brand/SpaavsLogo";
 import { SocialLinks } from "@/components/brand/SocialLinks";
 import { ButtonLink } from "@/components/ui/Button";
@@ -10,8 +10,52 @@ import { siteConfig } from "@/lib/site";
 
 export function Header() {
   const pathname = usePathname();
+  const headerRef = useRef<HTMLElement>(null);
   const [openPath, setOpenPath] = useState<string | null>(null);
+  const [overLight, setOverLight] = useState(false);
   const open = openPath === pathname;
+
+  useEffect(() => {
+    const header = headerRef.current;
+    if (!header) return;
+    const targets = [
+      ...document.querySelectorAll("[data-header-surface='light']"),
+    ];
+    if (targets.length === 0) return;
+
+    const active = new Set<Element>();
+    const observe = () => {
+      const height = header.getBoundingClientRect().height;
+      const observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) active.add(entry.target);
+            else active.delete(entry.target);
+          }
+          setOverLight(active.size > 0);
+        },
+        {
+          rootMargin: `0px 0px -${Math.max(window.innerHeight - height, 0)}px 0px`,
+          threshold: 0,
+        },
+      );
+      for (const target of targets) observer.observe(target);
+      return observer;
+    };
+
+    let observer = observe();
+    const onResize = () => {
+      observer.disconnect();
+      active.clear();
+      setOverLight(false);
+      observer = observe();
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", onResize);
+    };
+  }, [pathname]);
 
   useEffect(() => {
     document.body.style.overflow = open ? "hidden" : "";
@@ -21,7 +65,10 @@ export function Header() {
   }, [open]);
 
   return (
-    <header className="sticky top-0 z-50 border-b border-[var(--border)] bg-[color:var(--bg)/0.92] backdrop-blur-md">
+    <header
+      ref={headerRef}
+      className={`site-header sticky top-0 z-50 border-b border-[var(--border)] ${overLight ? "is-over-light" : ""}`}
+    >
       <div className="mx-auto max-w-6xl px-5 md:px-8">
         <div className="flex h-16 items-center justify-between gap-4 md:h-[4.25rem]">
           <Link
@@ -32,7 +79,7 @@ export function Header() {
             <SpaavsLogo
               height={32}
               priority
-              className="inline-flex items-center"
+              className="wordmark-on-header inline-flex items-center"
               heightClassName="h-7 md:h-8"
             />
           </Link>

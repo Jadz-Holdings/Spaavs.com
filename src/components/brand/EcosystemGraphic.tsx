@@ -4,7 +4,11 @@
  */
 export function EcosystemGraphic() {
   return (
-    <section className="spaavs-ecosystem" aria-labelledby="se-title">
+    <section
+      className="spaavs-ecosystem"
+      aria-labelledby="se-title"
+      data-header-surface="light"
+    >
       <h2 id="se-title">SPAAVS Intelligent Mobility Infrastructure</h2>
       <div className="se-grid">
         <div className="se-card">
