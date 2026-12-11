@@ -49,6 +49,9 @@
     },
     "enableGeoRegionTag": {
       "value": false
+    },
+    "betaHostname": {
+      "value": ""
     }
   }
 }

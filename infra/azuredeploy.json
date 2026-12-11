@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "11953004332327857230"
+      "templateHash": "16934737621704573055"
     }
   },
   "parameters": {
@@ -52,6 +52,13 @@
       "defaultValue": false,
       "metadata": {
         "description": "Tag each response with the visitor's data region (eu, me, sa, na) from their IP country, as header X-Data-Region and cookie data_region, so the app can pick the matching regional backend. The IP itself is not stored."
+      }
+    },
+    "betaHostname": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Hostname of the Static Web Apps \"beta\" environment. When set, requests with cookie release_ring=beta are routed there, uncached. Empty to skip."
       }
     },
     "staticWebAppSku": {
@@ -180,6 +187,7 @@
     ],
     "isPremium": "[equals(parameters('frontDoorSku'), 'Premium_AzureFrontDoor')]",
     "useAuthProxy": "[not(empty(parameters('firebaseAuthHost')))]",
+    "useBetaRing": "[not(empty(parameters('betaHostname')))]",
     "probe": {
       "probePath": "/",
       "probeRequestType": "HEAD",
@@ -555,6 +563,91 @@
       ]
     },
     {
+      "condition": "[variables('useBetaRing')]",
+      "type": "Microsoft.Cdn/profiles/originGroups",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}', parameters('frontDoorName'), 'og-swa-beta')]",
+      "properties": {
+        "loadBalancingSettings": "[variables('lb')]",
+        "healthProbeSettings": "[variables('probe')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('useBetaRing')]",
+      "type": "Microsoft.Cdn/profiles/originGroups/origins",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}/{2}', parameters('frontDoorName'), 'og-swa-beta', 'swa-beta')]",
+      "properties": {
+        "hostName": "[if(variables('useBetaRing'), parameters('betaHostname'), 'unused.invalid')]",
+        "originHostHeader": "[if(variables('useBetaRing'), parameters('betaHostname'), 'unused.invalid')]",
+        "httpsPort": 443,
+        "priority": 1,
+        "weight": 1000,
+        "enforceCertificateNameCheck": true
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-swa-beta')]"
+      ]
+    },
+    {
+      "condition": "[variables('useBetaRing')]",
+      "type": "Microsoft.Cdn/profiles/ruleSets",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}', parameters('frontDoorName'), 'releasering')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('useBetaRing')]",
+      "type": "Microsoft.Cdn/profiles/ruleSets/rules",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}/{2}', parameters('frontDoorName'), 'releasering', 'betacookie')]",
+      "properties": {
+        "order": 1,
+        "conditions": [
+          {
+            "name": "Cookies",
+            "parameters": {
+              "typeName": "DeliveryRuleCookiesConditionParameters",
+              "selector": "release_ring",
+              "operator": "Equal",
+              "negateCondition": false,
+              "matchValues": [
+                "beta"
+              ],
+              "transforms": [
+                "Lowercase"
+              ]
+            }
+          }
+        ],
+        "actions": [
+          {
+            "name": "RouteConfigurationOverride",
+            "parameters": {
+              "typeName": "DeliveryRuleRouteConfigurationOverrideActionParameters",
+              "originGroupOverride": {
+                "originGroup": {
+                  "id": "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-swa-beta')]"
+                },
+                "forwardingProtocol": "HttpsOnly"
+              }
+            }
+          }
+        ],
+        "matchProcessingBehavior": "Continue"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-swa-beta')]",
+        "[resourceId('Microsoft.Cdn/profiles/originGroups/origins', parameters('frontDoorName'), 'og-swa-beta', 'swa-beta')]",
+        "[resourceId('Microsoft.Cdn/profiles/ruleSets', parameters('frontDoorName'), 'releasering')]"
+      ]
+    },
+    {
       "condition": "[variables('useAuthProxy')]",
       "type": "Microsoft.Cdn/profiles/afdEndpoints/routes",
       "apiVersion": "2024-02-01",
@@ -626,7 +719,7 @@
         "originGroup": {
           "id": "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-swa')]"
         },
-        "ruleSets": "[if(parameters('enableGeoRegionTag'), createArray(createObject('id', resourceId('Microsoft.Cdn/profiles/ruleSets', parameters('frontDoorName'), 'dataregion'))), createArray())]",
+        "ruleSets": "[concat(if(variables('useBetaRing'), createArray(createObject('id', resourceId('Microsoft.Cdn/profiles/ruleSets', parameters('frontDoorName'), 'releasering'))), createArray()), if(parameters('enableGeoRegionTag'), createArray(createObject('id', resourceId('Microsoft.Cdn/profiles/ruleSets', parameters('frontDoorName'), 'dataregion'))), createArray()))]",
         "customDomains": "[variables('customDomainRefs')]",
         "supportedProtocols": [
           "Http",
@@ -651,6 +744,8 @@
         "[resourceId('Microsoft.Cdn/profiles/ruleSets', parameters('frontDoorName'), 'dataregion')]",
         "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-swa')]",
         "[resourceId('Microsoft.Cdn/profiles/originGroups/origins', parameters('frontDoorName'), 'og-swa', 'swa')]",
+        "[resourceId('Microsoft.Cdn/profiles/ruleSets/rules', parameters('frontDoorName'), 'releasering', 'betacookie')]",
+        "[resourceId('Microsoft.Cdn/profiles/ruleSets', parameters('frontDoorName'), 'releasering')]",
         "[resourceId('Microsoft.Cdn/profiles/afdEndpoints/routes', parameters('frontDoorName'), parameters('frontDoorEndpointName'), 'firebase-auth')]",
         "[resourceId('Microsoft.Cdn/profiles/afdEndpoints/routes', parameters('frontDoorName'), parameters('frontDoorEndpointName'), 'images')]"
       ]

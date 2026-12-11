@@ -1,0 +1,72 @@
+# spaavs.com: Azure DevOps pipeline. Branches: test -> beta -> prod. GitHub = mirror backup.
+# Service connection "sc-spaavs-prod" / "sc-spaavs-nonprod": Azure Resource Manager,
+# workload identity federation (no secrets). Environments "spaavs-test", "spaavs-staging",
+# "spaavs-beta", "spaavs-prod" in Pipelines > Environments; add Donald as approver on spaavs-prod.
+# Variable group "spaavs-web": SWA_NAME, SWA_RG, SWA_NAME_TEST, SWA_RG_TEST, GITHUB_MIRROR_URL,
+# and secret GITHUB_MIRROR_TOKEN (fine-grained PAT, contents:write on the mirror repo only).
+
+trigger:
+  branches:
+    include: [test, beta, prod]
+pr:
+  branches:
+    include: [test, beta, prod]
+
+variables:
+  - group: spaavs-web
+  - name: isTest
+    value: $[eq(variables['Build.SourceBranch'], 'refs/heads/test')]
+  - name: isBeta
+    value: $[eq(variables['Build.SourceBranch'], 'refs/heads/beta')]
+  - name: isProd
+    value: $[eq(variables['Build.SourceBranch'], 'refs/heads/prod')]
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: Build
+    jobs:
+      - job: build
+        steps:
+          - task: NodeTool@0
+            inputs: { versionSpec: "22.x" }
+          - script: npm ci
+          - script: npm run lint
+          - script: npm run build
+            env: { NEXT_PUBLIC_SITE_URL: https://spaavs.com }
+          - script: test -f out/index.html && test -f out/staticwebapp.config.json && test -f out/manifest.webmanifest && test -f out/sw.js
+            displayName: Check build output
+          - task: MicrosoftSecurityDevOps@1
+            displayName: Security scan (secrets, dependencies, IaC)
+            inputs: { categories: "secrets,code,IaC" }
+          - publish: out
+            artifact: site
+
+  - template: pipelines/templates/swa-deploy.yml
+    parameters: { stage: Test, environment: spaavs-test, serviceConnection: sc-spaavs-nonprod, swaName: $(SWA_NAME_TEST), swaRg: $(SWA_RG_TEST), swaEnv: "", condition: "and(succeeded(), eq(variables.isTest, true))" }
+
+  - template: pipelines/templates/swa-deploy.yml
+    parameters: { stage: Staging, environment: spaavs-staging, serviceConnection: sc-spaavs-prod, swaName: $(SWA_NAME), swaRg: $(SWA_RG), swaEnv: staging, condition: "and(succeeded(), eq(variables.isBeta, true))" }
+
+  - template: pipelines/templates/swa-deploy.yml
+    parameters: { stage: Beta, environment: spaavs-beta, serviceConnection: sc-spaavs-prod, swaName: $(SWA_NAME), swaRg: $(SWA_RG), swaEnv: beta, dependsOn: [Staging], condition: "and(succeeded(), eq(variables.isBeta, true))" }
+
+  - template: pipelines/templates/swa-deploy.yml
+    parameters: { stage: Prod, environment: spaavs-prod, serviceConnection: sc-spaavs-prod, swaName: $(SWA_NAME), swaRg: $(SWA_RG), swaEnv: "", condition: "and(succeeded(), eq(variables.isProd, true))" }
+
+  - stage: Mirror
+    displayName: Mirror to GitHub (backup)
+    dependsOn: [Build]
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - job: mirror
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: true
+          - script: |
+              git push --prune "https://x-access-token:${GITHUB_MIRROR_TOKEN}@${GITHUB_MIRROR_URL#https://}" \
+                "+refs/remotes/origin/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
+            displayName: Push all branches and tags to GitHub
+            env: { GITHUB_MIRROR_TOKEN: $(GITHUB_MIRROR_TOKEN) }

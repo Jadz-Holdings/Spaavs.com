@@ -1,0 +1,55 @@
+# Deploys the "site" artifact to a Static Web App (production when swaEnv is empty,
+# otherwise the named environment, e.g. staging or beta). Gets the deployment token at
+# run time through the federated service connection, so no token is stored.
+parameters:
+  - name: stage
+  - name: environment
+  - name: serviceConnection
+  - name: swaName
+  - name: swaRg
+  - name: swaEnv
+    default: ""
+  - name: condition
+  - name: dependsOn
+    type: object
+    default: [Build]
+  - name: smokeUrlPath
+    default: "/"
+
+stages:
+  - stage: ${{ parameters.stage }}
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: ${{ parameters.condition }}
+    jobs:
+      - deployment: deploy
+        environment: ${{ parameters.environment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: site
+                - task: AzureCLI@2
+                  displayName: Get deployment token
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      token=$(az staticwebapp secrets list -n "${{ parameters.swaName }}" -g "${{ parameters.swaRg }}" --query properties.apiKey -o tsv)
+                      echo "##vso[task.setvariable variable=SWA_TOKEN;issecret=true]$token"
+                - task: AzureStaticWebApp@0
+                  displayName: Deploy ${{ parameters.stage }}
+                  inputs:
+                    workingDirectory: $(Pipeline.Workspace)/site
+                    app_location: /
+                    skip_app_build: true
+                    skip_api_build: true
+                    output_location: ""
+                    deployment_environment: ${{ parameters.swaEnv }}
+                    azure_static_web_apps_api_token: $(SWA_TOKEN)
+                - script: |
+                    url="$(AZURESTATICWEBAPP_STATIC_WEB_APP_URL)"
+                    echo "Smoke test $url${{ parameters.smokeUrlPath }}"
+                    curl -fsS -o /dev/null -w "%{http_code}\n" "$url${{ parameters.smokeUrlPath }}"
+                  displayName: Smoke test

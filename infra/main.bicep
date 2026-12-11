@@ -24,6 +24,9 @@ param logRetentionDays int = 30
 @description('Tag each response with the visitor\'s data region (eu, me, sa, na) from their IP country, as header X-Data-Region and cookie data_region, so the app can pick the matching regional backend. The IP itself is not stored.')
 param enableGeoRegionTag bool = false
 
+@description('Hostname of the Static Web Apps "beta" environment. When set, requests with cookie release_ring=beta are routed there, uncached. Empty to skip.')
+param betaHostname string = ''
+
 @description('Static Web Apps plan. Standard is needed for apps over 250 MB and to lock the app to Front Door.')
 @allowed(['Free', 'Standard'])
 param staticWebAppSku string = 'Standard'
@@ -69,6 +72,7 @@ param logWorkspaceName string = 'log-${name}-web'
 
 var isPremium = frontDoorSku == 'Premium_AzureFrontDoor'
 var useAuthProxy = !empty(firebaseAuthHost)
+var useBetaRing = !empty(betaHostname)
 var customDomainRefs = [for (d, i) in customDomains: { id: resourceId('Microsoft.Cdn/profiles/customDomains', afd.name, replace(d, '.', '-')) }]
 
 resource swa 'Microsoft.Web/staticSites@2023-12-01' = {
@@ -230,6 +234,57 @@ resource geoRules 'Microsoft.Cdn/profiles/ruleSets/rules@2024-02-01' = [for (c, 
   }
 }]
 
+// Beta ring: patrons holding the beta cookie get the beta build. Caching is off for them
+// (no cacheConfiguration in the override) so beta and prod pages never mix in the cache.
+resource ogBeta 'Microsoft.Cdn/profiles/originGroups@2024-02-01' = if (useBetaRing) {
+  parent: afd
+  name: 'og-swa-beta'
+  properties: { loadBalancingSettings: lb, healthProbeSettings: probe }
+}
+
+resource originBeta 'Microsoft.Cdn/profiles/originGroups/origins@2024-02-01' = if (useBetaRing) {
+  parent: ogBeta
+  name: 'swa-beta'
+  properties: {
+    hostName: useBetaRing ? betaHostname : 'unused.invalid'
+    originHostHeader: useBetaRing ? betaHostname : 'unused.invalid'
+    httpsPort: 443
+    priority: 1
+    weight: 1000
+    enforceCertificateNameCheck: true
+  }
+}
+
+resource ringRuleSet 'Microsoft.Cdn/profiles/ruleSets@2024-02-01' = if (useBetaRing) {
+  parent: afd
+  name: 'releasering'
+}
+
+resource ringRule 'Microsoft.Cdn/profiles/ruleSets/rules@2024-02-01' = if (useBetaRing) {
+  parent: ringRuleSet
+  name: 'betacookie'
+  dependsOn: [originBeta]
+  properties: {
+    order: 1
+    conditions: [
+      {
+        name: 'Cookies'
+        parameters: { typeName: 'DeliveryRuleCookiesConditionParameters', selector: 'release_ring', operator: 'Equal', negateCondition: false, matchValues: ['beta'], transforms: ['Lowercase'] }
+      }
+    ]
+    actions: [
+      {
+        name: 'RouteConfigurationOverride'
+        parameters: {
+          typeName: 'DeliveryRuleRouteConfigurationOverrideActionParameters'
+          originGroupOverride: { originGroup: { id: ogBeta.id }, forwardingProtocol: 'HttpsOnly' }
+        }
+      }
+    ]
+    matchProcessingBehavior: 'Continue'
+  }
+}
+
 var compression = {
   isCompressionEnabled: true
   contentTypesToCompress: ['text/html', 'text/css', 'text/plain', 'text/javascript', 'application/javascript', 'application/json', 'application/manifest+json', 'image/svg+xml']
@@ -271,10 +326,10 @@ resource routeImages 'Microsoft.Cdn/profiles/afdEndpoints/routes@2024-02-01' = i
 resource routeDefault 'Microsoft.Cdn/profiles/afdEndpoints/routes@2024-02-01' = {
   parent: endpoint
   name: 'default'
-  dependsOn: [originSwa, domains, routeAuth, routeImages, geoRules]
+  dependsOn: [originSwa, domains, routeAuth, routeImages, geoRules, ringRule]
   properties: {
     originGroup: { id: ogSwa.id }
-    ruleSets: enableGeoRegionTag ? [{ id: geoRuleSet.id }] : []
+    ruleSets: concat(useBetaRing ? [{ id: ringRuleSet.id }] : [], enableGeoRegionTag ? [{ id: geoRuleSet.id }] : [])
     customDomains: customDomainRefs
     supportedProtocols: ['Http', 'Https']
     httpsRedirect: 'Enabled'
