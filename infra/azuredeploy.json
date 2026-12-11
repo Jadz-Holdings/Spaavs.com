@@ -1,0 +1,653 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "bicep",
+      "version": "0.49.2.45890",
+      "templateHash": "16063085817942506414"
+    }
+  },
+  "parameters": {
+    "name": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 12,
+      "metadata": {
+        "description": "Short name used in resource names, e.g. spaavs or floqmedia."
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "eastus2",
+      "allowedValues": [
+        "eastus2",
+        "centralus",
+        "westus2",
+        "westeurope",
+        "eastasia"
+      ],
+      "metadata": {
+        "description": "Region for the Static Web App control plane and the storage account. Content is served globally by Front Door."
+      }
+    },
+    "staticWebAppSku": {
+      "type": "string",
+      "defaultValue": "Standard",
+      "allowedValues": [
+        "Free",
+        "Standard"
+      ],
+      "metadata": {
+        "description": "Static Web Apps plan. Standard is needed for apps over 250 MB and to lock the app to Front Door."
+      }
+    },
+    "frontDoorSku": {
+      "type": "string",
+      "defaultValue": "Standard_AzureFrontDoor",
+      "allowedValues": [
+        "Standard_AzureFrontDoor",
+        "Premium_AzureFrontDoor"
+      ],
+      "metadata": {
+        "description": "Front Door tier. Premium adds the managed OWASP rule set and bot protection."
+      }
+    },
+    "customDomains": {
+      "type": "array",
+      "defaultValue": [],
+      "metadata": {
+        "description": "Custom hostnames to attach. Leave empty for the first deployment, then redeploy with them at DNS cutover."
+      }
+    },
+    "rateLimitPerMinute": {
+      "type": "int",
+      "defaultValue": 1000,
+      "metadata": {
+        "description": "Requests per minute from one client IP before the WAF blocks it."
+      }
+    },
+    "readOnlyMethods": {
+      "type": "bool",
+      "defaultValue": true,
+      "metadata": {
+        "description": "Block every method except GET, HEAD and OPTIONS. Safe when all form posts and API calls go to other hosts."
+      }
+    },
+    "enableImagesStorage": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": {
+        "description": "Create a public-read Blob container served at /images/* (for large image libraries)."
+      }
+    },
+    "firebaseAuthHost": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Firebase Auth host to proxy at /__/auth/*, e.g. myproject.firebaseapp.com. Empty to skip."
+      }
+    },
+    "dnsZones": {
+      "type": "array",
+      "defaultValue": [],
+      "metadata": {
+        "description": "Create Azure DNS zones for these apex domains (when nameservers move to Azure)."
+      }
+    },
+    "tags": {
+      "type": "object",
+      "defaultValue": {},
+      "metadata": {
+        "description": "Resource tags."
+      }
+    },
+    "staticWebAppName": {
+      "type": "string",
+      "defaultValue": "[format('swa-{0}-web', parameters('name'))]",
+      "metadata": {
+        "description": "Static Web App name."
+      }
+    },
+    "frontDoorName": {
+      "type": "string",
+      "defaultValue": "[format('afd-{0}-web', parameters('name'))]",
+      "metadata": {
+        "description": "Front Door profile name."
+      }
+    },
+    "frontDoorEndpointName": {
+      "type": "string",
+      "defaultValue": "[format('ep-{0}-web', parameters('name'))]",
+      "metadata": {
+        "description": "Front Door endpoint name (becomes <name>-<hash>.z01.azurefd.net)."
+      }
+    },
+    "wafPolicyName": {
+      "type": "string",
+      "defaultValue": "[format('waf{0}web', toLower(replace(parameters('name'), '-', '')))]",
+      "metadata": {
+        "description": "WAF policy name. Letters and digits only, must start with a letter."
+      }
+    },
+    "storageAccountName": {
+      "type": "string",
+      "defaultValue": "[take(format('st{0}{1}', toLower(replace(parameters('name'), '-', '')), uniqueString(resourceGroup().id)), 24)]",
+      "metadata": {
+        "description": "Storage account name for images. 3-24 lowercase letters and digits, globally unique."
+      }
+    },
+    "logWorkspaceName": {
+      "type": "string",
+      "defaultValue": "[format('log-{0}-web', parameters('name'))]",
+      "metadata": {
+        "description": "Log Analytics workspace name."
+      }
+    }
+  },
+  "variables": {
+    "copy": [
+      {
+        "name": "customDomainRefs",
+        "count": "[length(parameters('customDomains'))]",
+        "input": {
+          "id": "[resourceId('Microsoft.Cdn/profiles/customDomains', parameters('frontDoorName'), replace(parameters('customDomains')[copyIndex('customDomainRefs')], '.', '-'))]"
+        }
+      }
+    ],
+    "isPremium": "[equals(parameters('frontDoorSku'), 'Premium_AzureFrontDoor')]",
+    "useAuthProxy": "[not(empty(parameters('firebaseAuthHost')))]",
+    "probe": {
+      "probePath": "/",
+      "probeRequestType": "HEAD",
+      "probeProtocol": "Https",
+      "probeIntervalInSeconds": 120
+    },
+    "lb": {
+      "sampleSize": 4,
+      "successfulSamplesRequired": 3,
+      "additionalLatencyInMilliseconds": 50
+    },
+    "compression": {
+      "isCompressionEnabled": true,
+      "contentTypesToCompress": [
+        "text/html",
+        "text/css",
+        "text/plain",
+        "text/javascript",
+        "application/javascript",
+        "application/json",
+        "application/manifest+json",
+        "image/svg+xml"
+      ]
+    },
+    "rateRule": {
+      "name": "RateLimitPerIp",
+      "priority": 100,
+      "enabledState": "Enabled",
+      "ruleType": "RateLimitRule",
+      "rateLimitDurationInMinutes": 1,
+      "rateLimitThreshold": "[parameters('rateLimitPerMinute')]",
+      "action": "Block",
+      "matchConditions": [
+        {
+          "matchVariable": "RemoteAddr",
+          "operator": "IPMatch",
+          "negateCondition": true,
+          "matchValue": [
+            "127.0.0.1"
+          ]
+        }
+      ]
+    },
+    "methodRule": {
+      "name": "ReadOnlyMethods",
+      "priority": 200,
+      "enabledState": "Enabled",
+      "ruleType": "MatchRule",
+      "action": "Block",
+      "matchConditions": [
+        {
+          "matchVariable": "RequestMethod",
+          "operator": "Equal",
+          "negateCondition": true,
+          "matchValue": [
+            "GET",
+            "HEAD",
+            "OPTIONS"
+          ]
+        }
+      ]
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Web/staticSites",
+      "apiVersion": "2023-12-01",
+      "name": "[parameters('staticWebAppName')]",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "sku": {
+        "name": "[parameters('staticWebAppSku')]",
+        "tier": "[parameters('staticWebAppSku')]"
+      },
+      "properties": {
+        "allowConfigFileUpdates": true,
+        "stagingEnvironmentPolicy": "Enabled"
+      }
+    },
+    {
+      "condition": "[parameters('enableImagesStorage')]",
+      "type": "Microsoft.Storage/storageAccounts",
+      "apiVersion": "2023-05-01",
+      "name": "[parameters('storageAccountName')]",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "kind": "StorageV2",
+      "sku": {
+        "name": "Standard_ZRS"
+      },
+      "properties": {
+        "accessTier": "Hot",
+        "allowBlobPublicAccess": true,
+        "allowSharedKeyAccess": true,
+        "minimumTlsVersion": "TLS1_2",
+        "supportsHttpsTrafficOnly": true
+      }
+    },
+    {
+      "condition": "[parameters('enableImagesStorage')]",
+      "type": "Microsoft.Storage/storageAccounts/blobServices",
+      "apiVersion": "2023-05-01",
+      "name": "[format('{0}/{1}', parameters('storageAccountName'), 'default')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]"
+      ]
+    },
+    {
+      "condition": "[parameters('enableImagesStorage')]",
+      "type": "Microsoft.Storage/storageAccounts/blobServices/containers",
+      "apiVersion": "2023-05-01",
+      "name": "[format('{0}/{1}/{2}', parameters('storageAccountName'), 'default', 'images')]",
+      "properties": {
+        "publicAccess": "Blob"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts/blobServices', parameters('storageAccountName'), 'default')]"
+      ]
+    },
+    {
+      "type": "Microsoft.Cdn/profiles",
+      "apiVersion": "2024-02-01",
+      "name": "[parameters('frontDoorName')]",
+      "location": "global",
+      "tags": "[parameters('tags')]",
+      "sku": {
+        "name": "[parameters('frontDoorSku')]"
+      },
+      "properties": {
+        "originResponseTimeoutSeconds": 60
+      }
+    },
+    {
+      "type": "Microsoft.Cdn/profiles/afdEndpoints",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}', parameters('frontDoorName'), parameters('frontDoorEndpointName'))]",
+      "location": "global",
+      "properties": {
+        "enabledState": "Enabled"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Cdn/profiles/originGroups",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}', parameters('frontDoorName'), 'og-swa')]",
+      "properties": {
+        "loadBalancingSettings": "[variables('lb')]",
+        "healthProbeSettings": "[variables('probe')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Cdn/profiles/originGroups/origins",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}/{2}', parameters('frontDoorName'), 'og-swa', 'swa')]",
+      "properties": {
+        "hostName": "[reference(resourceId('Microsoft.Web/staticSites', parameters('staticWebAppName')), '2023-12-01').defaultHostname]",
+        "originHostHeader": "[reference(resourceId('Microsoft.Web/staticSites', parameters('staticWebAppName')), '2023-12-01').defaultHostname]",
+        "httpsPort": 443,
+        "priority": 1,
+        "weight": 1000,
+        "enforceCertificateNameCheck": true
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-swa')]",
+        "[resourceId('Microsoft.Web/staticSites', parameters('staticWebAppName'))]"
+      ]
+    },
+    {
+      "condition": "[parameters('enableImagesStorage')]",
+      "type": "Microsoft.Cdn/profiles/originGroups",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}', parameters('frontDoorName'), 'og-images')]",
+      "properties": {
+        "loadBalancingSettings": "[variables('lb')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]"
+      ]
+    },
+    {
+      "condition": "[parameters('enableImagesStorage')]",
+      "type": "Microsoft.Cdn/profiles/originGroups/origins",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}/{2}', parameters('frontDoorName'), 'og-images', 'blob')]",
+      "properties": {
+        "hostName": "[if(parameters('enableImagesStorage'), replace(replace(reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.blob, 'https://', ''), '/', ''), 'unused.invalid')]",
+        "originHostHeader": "[if(parameters('enableImagesStorage'), replace(replace(reference(resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName')), '2023-05-01').primaryEndpoints.blob, 'https://', ''), '/', ''), 'unused.invalid')]",
+        "httpsPort": 443,
+        "priority": 1,
+        "weight": 1000,
+        "enforceCertificateNameCheck": true
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-images')]",
+        "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('useAuthProxy')]",
+      "type": "Microsoft.Cdn/profiles/originGroups",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}', parameters('frontDoorName'), 'og-firebase-auth')]",
+      "properties": {
+        "loadBalancingSettings": "[variables('lb')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('useAuthProxy')]",
+      "type": "Microsoft.Cdn/profiles/originGroups/origins",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}/{2}', parameters('frontDoorName'), 'og-firebase-auth', 'firebaseapp')]",
+      "properties": {
+        "hostName": "[if(variables('useAuthProxy'), parameters('firebaseAuthHost'), 'unused.invalid')]",
+        "originHostHeader": "[if(variables('useAuthProxy'), parameters('firebaseAuthHost'), 'unused.invalid')]",
+        "httpsPort": 443,
+        "priority": 1,
+        "weight": 1000,
+        "enforceCertificateNameCheck": true
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-firebase-auth')]"
+      ]
+    },
+    {
+      "copy": {
+        "name": "domains",
+        "count": "[length(parameters('customDomains'))]"
+      },
+      "type": "Microsoft.Cdn/profiles/customDomains",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}', parameters('frontDoorName'), replace(parameters('customDomains')[copyIndex()], '.', '-'))]",
+      "properties": {
+        "hostName": "[parameters('customDomains')[copyIndex()]]",
+        "tlsSettings": {
+          "certificateType": "ManagedCertificate",
+          "minimumTlsVersion": "TLS12"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]"
+      ]
+    },
+    {
+      "condition": "[variables('useAuthProxy')]",
+      "type": "Microsoft.Cdn/profiles/afdEndpoints/routes",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}/{2}', parameters('frontDoorName'), parameters('frontDoorEndpointName'), 'firebase-auth')]",
+      "properties": {
+        "originGroup": {
+          "id": "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-firebase-auth')]"
+        },
+        "customDomains": "[variables('customDomainRefs')]",
+        "supportedProtocols": [
+          "Https"
+        ],
+        "httpsRedirect": "Disabled",
+        "forwardingProtocol": "HttpsOnly",
+        "patternsToMatch": [
+          "/__/auth/*",
+          "/__/firebase/*"
+        ],
+        "linkToDefaultDomain": "Enabled"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]",
+        "domains",
+        "[resourceId('Microsoft.Cdn/profiles/afdEndpoints', parameters('frontDoorName'), parameters('frontDoorEndpointName'))]",
+        "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-firebase-auth')]",
+        "[resourceId('Microsoft.Cdn/profiles/originGroups/origins', parameters('frontDoorName'), 'og-firebase-auth', 'firebaseapp')]"
+      ]
+    },
+    {
+      "condition": "[parameters('enableImagesStorage')]",
+      "type": "Microsoft.Cdn/profiles/afdEndpoints/routes",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}/{2}', parameters('frontDoorName'), parameters('frontDoorEndpointName'), 'images')]",
+      "properties": {
+        "originGroup": {
+          "id": "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-images')]"
+        },
+        "originPath": "/images",
+        "customDomains": "[variables('customDomainRefs')]",
+        "supportedProtocols": [
+          "Http",
+          "Https"
+        ],
+        "httpsRedirect": "Enabled",
+        "forwardingProtocol": "HttpsOnly",
+        "patternsToMatch": [
+          "/images/*"
+        ],
+        "linkToDefaultDomain": "Enabled",
+        "cacheConfiguration": {
+          "queryStringCachingBehavior": "IgnoreQueryString",
+          "compressionSettings": "[variables('compression')]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]",
+        "domains",
+        "[resourceId('Microsoft.Cdn/profiles/afdEndpoints', parameters('frontDoorName'), parameters('frontDoorEndpointName'))]",
+        "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-images')]",
+        "[resourceId('Microsoft.Cdn/profiles/originGroups/origins', parameters('frontDoorName'), 'og-images', 'blob')]",
+        "[resourceId('Microsoft.Cdn/profiles/afdEndpoints/routes', parameters('frontDoorName'), parameters('frontDoorEndpointName'), 'firebase-auth')]"
+      ]
+    },
+    {
+      "type": "Microsoft.Cdn/profiles/afdEndpoints/routes",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}/{2}', parameters('frontDoorName'), parameters('frontDoorEndpointName'), 'default')]",
+      "properties": {
+        "originGroup": {
+          "id": "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-swa')]"
+        },
+        "customDomains": "[variables('customDomainRefs')]",
+        "supportedProtocols": [
+          "Http",
+          "Https"
+        ],
+        "httpsRedirect": "Enabled",
+        "forwardingProtocol": "HttpsOnly",
+        "patternsToMatch": [
+          "/*"
+        ],
+        "linkToDefaultDomain": "Enabled",
+        "cacheConfiguration": {
+          "queryStringCachingBehavior": "UseQueryString",
+          "compressionSettings": "[variables('compression')]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]",
+        "domains",
+        "[resourceId('Microsoft.Cdn/profiles/afdEndpoints', parameters('frontDoorName'), parameters('frontDoorEndpointName'))]",
+        "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-swa')]",
+        "[resourceId('Microsoft.Cdn/profiles/originGroups/origins', parameters('frontDoorName'), 'og-swa', 'swa')]",
+        "[resourceId('Microsoft.Cdn/profiles/afdEndpoints/routes', parameters('frontDoorName'), parameters('frontDoorEndpointName'), 'firebase-auth')]",
+        "[resourceId('Microsoft.Cdn/profiles/afdEndpoints/routes', parameters('frontDoorName'), parameters('frontDoorEndpointName'), 'images')]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/FrontDoorWebApplicationFirewallPolicies",
+      "apiVersion": "2024-02-01",
+      "name": "[parameters('wafPolicyName')]",
+      "location": "global",
+      "tags": "[parameters('tags')]",
+      "sku": {
+        "name": "[parameters('frontDoorSku')]"
+      },
+      "properties": {
+        "policySettings": {
+          "enabledState": "Enabled",
+          "mode": "Prevention",
+          "requestBodyCheck": "Enabled"
+        },
+        "customRules": {
+          "rules": "[if(parameters('readOnlyMethods'), createArray(variables('rateRule'), variables('methodRule')), createArray(variables('rateRule')))]"
+        },
+        "managedRules": {
+          "managedRuleSets": "[if(variables('isPremium'), createArray(createObject('ruleSetType', 'Microsoft_DefaultRuleSet', 'ruleSetVersion', '2.1', 'ruleSetAction', 'Block'), createObject('ruleSetType', 'Microsoft_BotManagerRuleSet', 'ruleSetVersion', '1.1')), createArray())]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Cdn/profiles/securityPolicies",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}', parameters('frontDoorName'), 'waf')]",
+      "properties": {
+        "parameters": {
+          "type": "WebApplicationFirewall",
+          "wafPolicy": {
+            "id": "[resourceId('Microsoft.Network/FrontDoorWebApplicationFirewallPolicies', parameters('wafPolicyName'))]"
+          },
+          "associations": [
+            {
+              "domains": "[concat(createArray(createObject('id', resourceId('Microsoft.Cdn/profiles/afdEndpoints', parameters('frontDoorName'), parameters('frontDoorEndpointName')))), variables('customDomainRefs'))]",
+              "patternsToMatch": [
+                "/*"
+              ]
+            }
+          ]
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]",
+        "domains",
+        "[resourceId('Microsoft.Cdn/profiles/afdEndpoints', parameters('frontDoorName'), parameters('frontDoorEndpointName'))]",
+        "[resourceId('Microsoft.Network/FrontDoorWebApplicationFirewallPolicies', parameters('wafPolicyName'))]"
+      ]
+    },
+    {
+      "copy": {
+        "name": "zones",
+        "count": "[length(parameters('dnsZones'))]"
+      },
+      "type": "Microsoft.Network/dnsZones",
+      "apiVersion": "2018-05-01",
+      "name": "[parameters('dnsZones')[copyIndex()]]",
+      "location": "global",
+      "tags": "[parameters('tags')]"
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces",
+      "apiVersion": "2023-09-01",
+      "name": "[parameters('logWorkspaceName')]",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "properties": {
+        "sku": {
+          "name": "PerGB2018"
+        },
+        "retentionInDays": 30
+      }
+    },
+    {
+      "type": "Microsoft.Insights/diagnosticSettings",
+      "apiVersion": "2021-05-01-preview",
+      "scope": "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]",
+      "name": "to-log-analytics",
+      "properties": {
+        "workspaceId": "[resourceId('Microsoft.OperationalInsights/workspaces', parameters('logWorkspaceName'))]",
+        "logs": [
+          {
+            "categoryGroup": "allLogs",
+            "enabled": true
+          }
+        ],
+        "metrics": [
+          {
+            "category": "AllMetrics",
+            "enabled": true
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]",
+        "[resourceId('Microsoft.OperationalInsights/workspaces', parameters('logWorkspaceName'))]"
+      ]
+    }
+  ],
+  "outputs": {
+    "staticWebAppName": {
+      "type": "string",
+      "value": "[parameters('staticWebAppName')]"
+    },
+    "staticWebAppHostname": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Web/staticSites', parameters('staticWebAppName')), '2023-12-01').defaultHostname]"
+    },
+    "frontDoorEndpointHostname": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Cdn/profiles/afdEndpoints', parameters('frontDoorName'), parameters('frontDoorEndpointName')), '2024-02-01').hostName]"
+    },
+    "frontDoorId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName')), '2024-02-01').frontDoorId]"
+    },
+    "imagesStorageAccount": {
+      "type": "string",
+      "value": "[if(parameters('enableImagesStorage'), parameters('storageAccountName'), '')]"
+    },
+    "customDomainValidation": {
+      "type": "array",
+      "copy": {
+        "count": "[length(parameters('customDomains'))]",
+        "input": {
+          "hostName": "[parameters('customDomains')[copyIndex()]]",
+          "txtRecordName": "[format('_dnsauth.{0}', parameters('customDomains')[copyIndex()])]",
+          "txtRecordValue": "[reference(resourceId('Microsoft.Cdn/profiles/customDomains', parameters('frontDoorName'), replace(parameters('customDomains')[copyIndex()], '.', '-')), '2024-02-01').validationProperties.validationToken]",
+          "cnameTarget": "[reference(resourceId('Microsoft.Cdn/profiles/afdEndpoints', parameters('frontDoorName'), parameters('frontDoorEndpointName')), '2024-02-01').hostName]"
+        }
+      }
+    },
+    "dnsZoneNameServers": {
+      "type": "array",
+      "copy": {
+        "count": "[length(parameters('dnsZones'))]",
+        "input": {
+          "zone": "[parameters('dnsZones')[copyIndex()]]",
+          "nameServers": "[reference(resourceId('Microsoft.Network/dnsZones', parameters('dnsZones')[copyIndex()]), '2018-05-01').nameServers]"
+        }
+      }
+    }
+  }
+}

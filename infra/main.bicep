@@ -1,0 +1,337 @@
+// Front end on Azure: Static Web Apps behind Azure Front Door with a WAF.
+// One template for both companies; deploy once per resource group.
+//   SPAAVS:    parameters.spaavs.json
+//   FloqMedia: parameters.floqmedia.json (adds Blob images and the Firebase Auth proxy)
+targetScope = 'resourceGroup'
+
+@description('Short name used in resource names, e.g. spaavs or floqmedia.')
+@minLength(3)
+@maxLength(12)
+param name string
+
+@description('Region for the Static Web App control plane and the storage account. Content is served globally by Front Door.')
+@allowed(['eastus2', 'centralus', 'westus2', 'westeurope', 'eastasia'])
+param location string = 'eastus2'
+
+@description('Static Web Apps plan. Standard is needed for apps over 250 MB and to lock the app to Front Door.')
+@allowed(['Free', 'Standard'])
+param staticWebAppSku string = 'Standard'
+
+@description('Front Door tier. Premium adds the managed OWASP rule set and bot protection.')
+@allowed(['Standard_AzureFrontDoor', 'Premium_AzureFrontDoor'])
+param frontDoorSku string = 'Standard_AzureFrontDoor'
+
+@description('Custom hostnames to attach. Leave empty for the first deployment, then redeploy with them at DNS cutover.')
+param customDomains array = []
+
+@description('Requests per minute from one client IP before the WAF blocks it.')
+param rateLimitPerMinute int = 1000
+
+@description('Block every method except GET, HEAD and OPTIONS. Safe when all form posts and API calls go to other hosts.')
+param readOnlyMethods bool = true
+
+@description('Create a public-read Blob container served at /images/* (for large image libraries).')
+param enableImagesStorage bool = false
+
+@description('Firebase Auth host to proxy at /__/auth/*, e.g. myproject.firebaseapp.com. Empty to skip.')
+param firebaseAuthHost string = ''
+
+@description('Create Azure DNS zones for these apex domains (when nameservers move to Azure).')
+param dnsZones array = []
+
+@description('Resource tags.')
+param tags object = {}
+
+// Resource names. Defaults follow the Microsoft CAF abbreviations; override each one to match your naming convention.
+@description('Static Web App name.')
+param staticWebAppName string = 'swa-${name}-web'
+@description('Front Door profile name.')
+param frontDoorName string = 'afd-${name}-web'
+@description('Front Door endpoint name (becomes <name>-<hash>.z01.azurefd.net).')
+param frontDoorEndpointName string = 'ep-${name}-web'
+@description('WAF policy name. Letters and digits only, must start with a letter.')
+param wafPolicyName string = 'waf${toLower(replace(name, '-', ''))}web'
+@description('Storage account name for images. 3-24 lowercase letters and digits, globally unique.')
+param storageAccountName string = take('st${toLower(replace(name, '-', ''))}${uniqueString(resourceGroup().id)}', 24)
+@description('Log Analytics workspace name.')
+param logWorkspaceName string = 'log-${name}-web'
+
+var isPremium = frontDoorSku == 'Premium_AzureFrontDoor'
+var useAuthProxy = !empty(firebaseAuthHost)
+var customDomainRefs = [for (d, i) in customDomains: { id: resourceId('Microsoft.Cdn/profiles/customDomains', afd.name, replace(d, '.', '-')) }]
+
+resource swa 'Microsoft.Web/staticSites@2023-12-01' = {
+  name: staticWebAppName
+  location: location
+  tags: tags
+  sku: { name: staticWebAppSku, tier: staticWebAppSku }
+  properties: {
+    allowConfigFileUpdates: true
+    stagingEnvironmentPolicy: 'Enabled'
+  }
+}
+
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = if (enableImagesStorage) {
+  name: storageAccountName
+  location: location
+  tags: tags
+  kind: 'StorageV2'
+  sku: { name: 'Standard_ZRS' }
+  properties: {
+    accessTier: 'Hot'
+    allowBlobPublicAccess: true
+    allowSharedKeyAccess: true
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = if (enableImagesStorage) {
+  parent: storage
+  name: 'default'
+}
+
+resource imagesContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = if (enableImagesStorage) {
+  parent: blobService
+  name: 'images'
+  properties: { publicAccess: 'Blob' }
+}
+
+resource afd 'Microsoft.Cdn/profiles@2024-02-01' = {
+  name: frontDoorName
+  location: 'global'
+  tags: tags
+  sku: { name: frontDoorSku }
+  properties: { originResponseTimeoutSeconds: 60 }
+}
+
+resource endpoint 'Microsoft.Cdn/profiles/afdEndpoints@2024-02-01' = {
+  parent: afd
+  name: frontDoorEndpointName
+  location: 'global'
+  properties: { enabledState: 'Enabled' }
+}
+
+var probe = { probePath: '/', probeRequestType: 'HEAD', probeProtocol: 'Https', probeIntervalInSeconds: 120 }
+var lb = { sampleSize: 4, successfulSamplesRequired: 3, additionalLatencyInMilliseconds: 50 }
+
+resource ogSwa 'Microsoft.Cdn/profiles/originGroups@2024-02-01' = {
+  parent: afd
+  name: 'og-swa'
+  properties: { loadBalancingSettings: lb, healthProbeSettings: probe }
+}
+
+resource originSwa 'Microsoft.Cdn/profiles/originGroups/origins@2024-02-01' = {
+  parent: ogSwa
+  name: 'swa'
+  properties: {
+    hostName: swa.properties.defaultHostname
+    originHostHeader: swa.properties.defaultHostname
+    httpsPort: 443
+    priority: 1
+    weight: 1000
+    enforceCertificateNameCheck: true
+  }
+}
+
+resource ogImages 'Microsoft.Cdn/profiles/originGroups@2024-02-01' = if (enableImagesStorage) {
+  parent: afd
+  name: 'og-images'
+  properties: { loadBalancingSettings: lb }
+}
+
+resource originImages 'Microsoft.Cdn/profiles/originGroups/origins@2024-02-01' = if (enableImagesStorage) {
+  parent: ogImages
+  name: 'blob'
+  properties: {
+    hostName: enableImagesStorage ? replace(replace(storage!.properties.primaryEndpoints.blob, 'https://', ''), '/', '') : 'unused.invalid'
+    originHostHeader: enableImagesStorage ? replace(replace(storage!.properties.primaryEndpoints.blob, 'https://', ''), '/', '') : 'unused.invalid'
+    httpsPort: 443
+    priority: 1
+    weight: 1000
+    enforceCertificateNameCheck: true
+  }
+}
+
+resource ogAuth 'Microsoft.Cdn/profiles/originGroups@2024-02-01' = if (useAuthProxy) {
+  parent: afd
+  name: 'og-firebase-auth'
+  properties: { loadBalancingSettings: lb }
+}
+
+resource originAuth 'Microsoft.Cdn/profiles/originGroups/origins@2024-02-01' = if (useAuthProxy) {
+  parent: ogAuth
+  name: 'firebaseapp'
+  properties: {
+    hostName: useAuthProxy ? firebaseAuthHost : 'unused.invalid'
+    originHostHeader: useAuthProxy ? firebaseAuthHost : 'unused.invalid'
+    httpsPort: 443
+    priority: 1
+    weight: 1000
+    enforceCertificateNameCheck: true
+  }
+}
+
+resource domains 'Microsoft.Cdn/profiles/customDomains@2024-02-01' = [for d in customDomains: {
+  parent: afd
+  name: replace(d, '.', '-')
+  properties: {
+    hostName: d
+    tlsSettings: { certificateType: 'ManagedCertificate', minimumTlsVersion: 'TLS12' }
+  }
+}]
+
+var compression = {
+  isCompressionEnabled: true
+  contentTypesToCompress: ['text/html', 'text/css', 'text/plain', 'text/javascript', 'application/javascript', 'application/json', 'application/manifest+json', 'image/svg+xml']
+}
+
+resource routeAuth 'Microsoft.Cdn/profiles/afdEndpoints/routes@2024-02-01' = if (useAuthProxy) {
+  parent: endpoint
+  name: 'firebase-auth'
+  dependsOn: [originAuth, domains]
+  properties: {
+    originGroup: { id: ogAuth.id }
+    customDomains: customDomainRefs
+    supportedProtocols: ['Https']
+    httpsRedirect: 'Disabled'
+    forwardingProtocol: 'HttpsOnly'
+    patternsToMatch: ['/__/auth/*', '/__/firebase/*']
+    linkToDefaultDomain: 'Enabled'
+    // No cacheConfiguration: auth responses are never cached.
+  }
+}
+
+resource routeImages 'Microsoft.Cdn/profiles/afdEndpoints/routes@2024-02-01' = if (enableImagesStorage) {
+  parent: endpoint
+  name: 'images'
+  dependsOn: [originImages, domains, routeAuth]
+  properties: {
+    originGroup: { id: ogImages.id }
+    originPath: '/images'
+    customDomains: customDomainRefs
+    supportedProtocols: ['Http', 'Https']
+    httpsRedirect: 'Enabled'
+    forwardingProtocol: 'HttpsOnly'
+    patternsToMatch: ['/images/*']
+    linkToDefaultDomain: 'Enabled'
+    cacheConfiguration: { queryStringCachingBehavior: 'IgnoreQueryString', compressionSettings: compression }
+  }
+}
+
+resource routeDefault 'Microsoft.Cdn/profiles/afdEndpoints/routes@2024-02-01' = {
+  parent: endpoint
+  name: 'default'
+  dependsOn: [originSwa, domains, routeAuth, routeImages]
+  properties: {
+    originGroup: { id: ogSwa.id }
+    customDomains: customDomainRefs
+    supportedProtocols: ['Http', 'Https']
+    httpsRedirect: 'Enabled'
+    forwardingProtocol: 'HttpsOnly'
+    patternsToMatch: ['/*']
+    linkToDefaultDomain: 'Enabled'
+    cacheConfiguration: { queryStringCachingBehavior: 'UseQueryString', compressionSettings: compression }
+  }
+}
+
+var rateRule = {
+  name: 'RateLimitPerIp'
+  priority: 100
+  enabledState: 'Enabled'
+  ruleType: 'RateLimitRule'
+  rateLimitDurationInMinutes: 1
+  rateLimitThreshold: rateLimitPerMinute
+  action: 'Block'
+  matchConditions: [
+    { matchVariable: 'RemoteAddr', operator: 'IPMatch', negateCondition: true, matchValue: ['127.0.0.1'] }
+  ]
+}
+var methodRule = {
+  name: 'ReadOnlyMethods'
+  priority: 200
+  enabledState: 'Enabled'
+  ruleType: 'MatchRule'
+  action: 'Block'
+  matchConditions: [
+    { matchVariable: 'RequestMethod', operator: 'Equal', negateCondition: true, matchValue: ['GET', 'HEAD', 'OPTIONS'] }
+  ]
+}
+
+resource waf 'Microsoft.Network/FrontDoorWebApplicationFirewallPolicies@2024-02-01' = {
+  name: wafPolicyName
+  location: 'global'
+  tags: tags
+  sku: { name: frontDoorSku }
+  properties: {
+    policySettings: { enabledState: 'Enabled', mode: 'Prevention', requestBodyCheck: 'Enabled' }
+    customRules: { rules: readOnlyMethods ? [rateRule, methodRule] : [rateRule] }
+    managedRules: {
+      managedRuleSets: isPremium ? [
+        { ruleSetType: 'Microsoft_DefaultRuleSet', ruleSetVersion: '2.1', ruleSetAction: 'Block' }
+        { ruleSetType: 'Microsoft_BotManagerRuleSet', ruleSetVersion: '1.1' }
+      ] : []
+    }
+  }
+}
+
+resource securityPolicy 'Microsoft.Cdn/profiles/securityPolicies@2024-02-01' = {
+  parent: afd
+  name: 'waf'
+  dependsOn: [domains]
+  properties: {
+    parameters: {
+      type: 'WebApplicationFirewall'
+      wafPolicy: { id: waf.id }
+      associations: [
+        {
+          domains: concat([{ id: endpoint.id }], customDomainRefs)
+          patternsToMatch: ['/*']
+        }
+      ]
+    }
+  }
+}
+
+resource zones 'Microsoft.Network/dnsZones@2018-05-01' = [for z in dnsZones: {
+  name: z
+  location: 'global'
+  tags: tags
+}]
+
+resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+  name: logWorkspaceName
+  location: location
+  tags: tags
+  properties: { sku: { name: 'PerGB2018' }, retentionInDays: 30 }
+}
+
+resource afdDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'to-log-analytics'
+  scope: afd
+  properties: {
+    workspaceId: workspace.id
+    logs: [
+      { categoryGroup: 'allLogs', enabled: true }
+    ]
+    metrics: [
+      { category: 'AllMetrics', enabled: true }
+    ]
+  }
+}
+
+output staticWebAppName string = swa.name
+output staticWebAppHostname string = swa.properties.defaultHostname
+output frontDoorEndpointHostname string = endpoint.properties.hostName
+output frontDoorId string = afd.properties.frontDoorId
+output imagesStorageAccount string = enableImagesStorage ? storage.name : ''
+output customDomainValidation array = [for (d, i) in customDomains: {
+  hostName: d
+  txtRecordName: '_dnsauth.${d}'
+  txtRecordValue: domains[i].properties.validationProperties.validationToken
+  cnameTarget: endpoint.properties.hostName
+}]
+output dnsZoneNameServers array = [for (z, i) in dnsZones: {
+  zone: z
+  nameServers: zones[i].properties.nameServers
+}]

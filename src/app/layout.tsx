@@ -1,7 +1,8 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Manrope, Sora } from "next/font/google";
 import { Footer } from "@/components/layout/Footer";
 import { Header } from "@/components/layout/Header";
+import { ServiceWorkerRegister } from "@/components/pwa/ServiceWorkerRegister";
 import { ThemeProvider } from "@/lib/theme";
 import { siteConfig } from "@/lib/site";
 import "./globals.css";
@@ -71,10 +72,19 @@ export const metadata: Metadata = {
     icon: [{ url: "/brand/favicon.png", type: "image/png" }],
     apple: [{ url: "/brand/apple-touch-icon.png" }],
   },
+  appleWebApp: {
+    capable: true,
+    title: "SPAAVS",
+    statusBarStyle: "default",
+  },
   robots: {
     index: true,
     follow: true,
   },
+};
+
+export const viewport: Viewport = {
+  themeColor: "#0abab5",
 };
 
 const organizationJsonLd = {
@@ -126,6 +136,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           <main className="flex-1">{children}</main>
           <Footer />
         </ThemeProvider>
+        <ServiceWorkerRegister />
       </body>
     </html>
   );
