@@ -2,16 +2,53 @@
   "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
   "contentVersion": "1.0.0.0",
   "parameters": {
-    "name": { "value": "spaavs" },
-    "location": { "value": "eastus2" },
-    "staticWebAppSku": { "value": "Standard" },
-    "frontDoorSku": { "value": "Standard_AzureFrontDoor" },
-    "customDomains": { "value": [] },
-    "rateLimitPerMinute": { "value": 1000 },
-    "readOnlyMethods": { "value": true },
-    "enableImagesStorage": { "value": false },
-    "firebaseAuthHost": { "value": "" },
-    "dnsZones": { "value": ["spaavs.com"] },
-    "tags": { "value": { "company": "Jadz Autonomous Parking And Electric Vehicle Services (SPAAVS)", "workload": "web", "env": "prod" } }
+    "name": {
+      "value": "spaavs"
+    },
+    "location": {
+      "value": "eastus2"
+    },
+    "staticWebAppSku": {
+      "value": "Standard"
+    },
+    "frontDoorSku": {
+      "value": "Standard_AzureFrontDoor"
+    },
+    "customDomains": {
+      "value": []
+    },
+    "rateLimitPerMinute": {
+      "value": 1000
+    },
+    "readOnlyMethods": {
+      "value": true
+    },
+    "enableImagesStorage": {
+      "value": false
+    },
+    "firebaseAuthHost": {
+      "value": ""
+    },
+    "dnsZones": {
+      "value": [
+        "spaavs.com"
+      ]
+    },
+    "tags": {
+      "value": {
+        "company": "Jadz Autonomous Parking And Electric Vehicle Services (SPAAVS)",
+        "workload": "web",
+        "env": "prod"
+      }
+    },
+    "dataLocation": {
+      "value": "westeurope"
+    },
+    "logRetentionDays": {
+      "value": 30
+    },
+    "enableGeoRegionTag": {
+      "value": false
+    }
   }
 }

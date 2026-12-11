@@ -13,6 +13,17 @@ param name string
 @allowed(['eastus2', 'centralus', 'westus2', 'westeurope', 'eastasia'])
 param location string = 'eastus2'
 
+@description('Region for data at rest on Azure (Front Door/WAF logs, which hold client IPs, and the images storage account). Default keeps logs in the EU for GDPR.')
+param dataLocation string = 'westeurope'
+
+@description('Log retention in days. Keep short: logs hold client IP addresses.')
+@minValue(30)
+@maxValue(730)
+param logRetentionDays int = 30
+
+@description('Tag each response with the visitor\'s data region (eu, me, sa, na) from their IP country, as header X-Data-Region and cookie data_region, so the app can pick the matching regional backend. The IP itself is not stored.')
+param enableGeoRegionTag bool = false
+
 @description('Static Web Apps plan. Standard is needed for apps over 250 MB and to lock the app to Front Door.')
 @allowed(['Free', 'Standard'])
 param staticWebAppSku string = 'Standard'
@@ -73,7 +84,7 @@ resource swa 'Microsoft.Web/staticSites@2023-12-01' = {
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = if (enableImagesStorage) {
   name: storageAccountName
-  location: location
+  location: dataLocation
   tags: tags
   kind: 'StorageV2'
   sku: { name: 'Standard_ZRS' }
@@ -181,6 +192,44 @@ resource domains 'Microsoft.Cdn/profiles/customDomains@2024-02-01' = [for d in c
   }
 }]
 
+
+// Data-region tagging. Country lists: EU/EEA/UK/CH -> eu, Middle East -> me, South America -> sa, everything else gets no header (the app treats that as na).
+var regionCountries = {
+  eu: ['AT', 'BE', 'BG', 'HR', 'CY', 'CZ', 'DK', 'EE', 'FI', 'FR', 'DE', 'GR', 'HU', 'IE', 'IT', 'LV', 'LT', 'LU', 'MT', 'NL', 'PL', 'PT', 'RO', 'SK', 'SI', 'ES', 'SE', 'IS', 'LI', 'NO', 'GB', 'CH']
+  me: ['AE', 'SA', 'QA', 'BH', 'KW', 'OM', 'JO', 'IL', 'LB', 'IQ', 'EG']
+  sa: ['BR', 'AR', 'CL', 'CO', 'PE', 'UY', 'PY', 'BO', 'EC', 'VE', 'GY', 'SR']
+}
+var geoChunks = flatten(map(items(regionCountries), r => map(range(0, (length(r.value) + 9) / 10), i => {
+  region: r.key
+  countries: take(skip(r.value, i * 10), 10)
+  idx: i
+})))
+
+resource geoRuleSet 'Microsoft.Cdn/profiles/ruleSets@2024-02-01' = if (enableGeoRegionTag) {
+  parent: afd
+  name: 'dataregion'
+}
+
+@batchSize(1)
+resource geoRules 'Microsoft.Cdn/profiles/ruleSets/rules@2024-02-01' = [for (c, i) in geoChunks: if (enableGeoRegionTag) {
+  parent: geoRuleSet
+  name: '${c.region}${c.idx}'
+  properties: {
+    order: i + 1
+    conditions: [
+      {
+        name: 'RemoteAddress'
+        parameters: { typeName: 'DeliveryRuleRemoteAddressConditionParameters', operator: 'GeoMatch', negateCondition: false, matchValues: c.countries }
+      }
+    ]
+    actions: [
+      { name: 'ModifyResponseHeader', parameters: { typeName: 'DeliveryRuleHeaderActionParameters', headerAction: 'Overwrite', headerName: 'X-Data-Region', value: c.region } }
+      { name: 'ModifyResponseHeader', parameters: { typeName: 'DeliveryRuleHeaderActionParameters', headerAction: 'Append', headerName: 'Set-Cookie', value: 'data_region=${c.region}; Path=/; Max-Age=86400; Secure; SameSite=Lax' } }
+    ]
+    matchProcessingBehavior: 'Stop'
+  }
+}]
+
 var compression = {
   isCompressionEnabled: true
   contentTypesToCompress: ['text/html', 'text/css', 'text/plain', 'text/javascript', 'application/javascript', 'application/json', 'application/manifest+json', 'image/svg+xml']
@@ -222,9 +271,10 @@ resource routeImages 'Microsoft.Cdn/profiles/afdEndpoints/routes@2024-02-01' = i
 resource routeDefault 'Microsoft.Cdn/profiles/afdEndpoints/routes@2024-02-01' = {
   parent: endpoint
   name: 'default'
-  dependsOn: [originSwa, domains, routeAuth, routeImages]
+  dependsOn: [originSwa, domains, routeAuth, routeImages, geoRules]
   properties: {
     originGroup: { id: ogSwa.id }
+    ruleSets: enableGeoRegionTag ? [{ id: geoRuleSet.id }] : []
     customDomains: customDomainRefs
     supportedProtocols: ['Http', 'Https']
     httpsRedirect: 'Enabled'
@@ -301,9 +351,9 @@ resource zones 'Microsoft.Network/dnsZones@2018-05-01' = [for z in dnsZones: {
 
 resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
   name: logWorkspaceName
-  location: location
+  location: dataLocation
   tags: tags
-  properties: { sku: { name: 'PerGB2018' }, retentionInDays: 30 }
+  properties: { sku: { name: 'PerGB2018' }, retentionInDays: logRetentionDays }
 }
 
 resource afdDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {

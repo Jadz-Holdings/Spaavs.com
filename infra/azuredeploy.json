@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "16063085817942506414"
+      "templateHash": "11953004332327857230"
     }
   },
   "parameters": {
@@ -29,6 +29,29 @@
       ],
       "metadata": {
         "description": "Region for the Static Web App control plane and the storage account. Content is served globally by Front Door."
+      }
+    },
+    "dataLocation": {
+      "type": "string",
+      "defaultValue": "westeurope",
+      "metadata": {
+        "description": "Region for data at rest on Azure (Front Door/WAF logs, which hold client IPs, and the images storage account). Default keeps logs in the EU for GDPR."
+      }
+    },
+    "logRetentionDays": {
+      "type": "int",
+      "defaultValue": 30,
+      "minValue": 30,
+      "maxValue": 730,
+      "metadata": {
+        "description": "Log retention in days. Keep short: logs hold client IP addresses."
+      }
+    },
+    "enableGeoRegionTag": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": {
+        "description": "Tag each response with the visitor's data region (eu, me, sa, na) from their IP country, as header X-Data-Region and cookie data_region, so the app can pick the matching regional backend. The IP itself is not stored."
       }
     },
     "staticWebAppSku": {
@@ -168,6 +191,70 @@
       "successfulSamplesRequired": 3,
       "additionalLatencyInMilliseconds": 50
     },
+    "regionCountries": {
+      "eu": [
+        "AT",
+        "BE",
+        "BG",
+        "HR",
+        "CY",
+        "CZ",
+        "DK",
+        "EE",
+        "FI",
+        "FR",
+        "DE",
+        "GR",
+        "HU",
+        "IE",
+        "IT",
+        "LV",
+        "LT",
+        "LU",
+        "MT",
+        "NL",
+        "PL",
+        "PT",
+        "RO",
+        "SK",
+        "SI",
+        "ES",
+        "SE",
+        "IS",
+        "LI",
+        "NO",
+        "GB",
+        "CH"
+      ],
+      "me": [
+        "AE",
+        "SA",
+        "QA",
+        "BH",
+        "KW",
+        "OM",
+        "JO",
+        "IL",
+        "LB",
+        "IQ",
+        "EG"
+      ],
+      "sa": [
+        "BR",
+        "AR",
+        "CL",
+        "CO",
+        "PE",
+        "UY",
+        "PY",
+        "BO",
+        "EC",
+        "VE",
+        "GY",
+        "SR"
+      ]
+    },
+    "geoChunks": "[flatten(map(items(variables('regionCountries')), lambda('r', map(range(0, div(add(length(lambdaVariables('r').value), 9), 10)), lambda('i', createObject('region', lambdaVariables('r').key, 'countries', take(skip(lambdaVariables('r').value, mul(lambdaVariables('i'), 10)), 10), 'idx', lambdaVariables('i')))))))]",
     "compression": {
       "isCompressionEnabled": true,
       "contentTypesToCompress": [
@@ -241,7 +328,7 @@
       "type": "Microsoft.Storage/storageAccounts",
       "apiVersion": "2023-05-01",
       "name": "[parameters('storageAccountName')]",
-      "location": "[parameters('location')]",
+      "location": "[parameters('dataLocation')]",
       "tags": "[parameters('tags')]",
       "kind": "StorageV2",
       "sku": {
@@ -409,6 +496,65 @@
       ]
     },
     {
+      "condition": "[parameters('enableGeoRegionTag')]",
+      "type": "Microsoft.Cdn/profiles/ruleSets",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}', parameters('frontDoorName'), 'dataregion')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]"
+      ]
+    },
+    {
+      "copy": {
+        "name": "geoRules",
+        "count": "[length(variables('geoChunks'))]",
+        "mode": "serial",
+        "batchSize": 1
+      },
+      "condition": "[parameters('enableGeoRegionTag')]",
+      "type": "Microsoft.Cdn/profiles/ruleSets/rules",
+      "apiVersion": "2024-02-01",
+      "name": "[format('{0}/{1}/{2}', parameters('frontDoorName'), 'dataregion', format('{0}{1}', variables('geoChunks')[copyIndex()].region, variables('geoChunks')[copyIndex()].idx))]",
+      "properties": {
+        "order": "[add(copyIndex(), 1)]",
+        "conditions": [
+          {
+            "name": "RemoteAddress",
+            "parameters": {
+              "typeName": "DeliveryRuleRemoteAddressConditionParameters",
+              "operator": "GeoMatch",
+              "negateCondition": false,
+              "matchValues": "[variables('geoChunks')[copyIndex()].countries]"
+            }
+          }
+        ],
+        "actions": [
+          {
+            "name": "ModifyResponseHeader",
+            "parameters": {
+              "typeName": "DeliveryRuleHeaderActionParameters",
+              "headerAction": "Overwrite",
+              "headerName": "X-Data-Region",
+              "value": "[variables('geoChunks')[copyIndex()].region]"
+            }
+          },
+          {
+            "name": "ModifyResponseHeader",
+            "parameters": {
+              "typeName": "DeliveryRuleHeaderActionParameters",
+              "headerAction": "Append",
+              "headerName": "Set-Cookie",
+              "value": "[format('data_region={0}; Path=/; Max-Age=86400; Secure; SameSite=Lax', variables('geoChunks')[copyIndex()].region)]"
+            }
+          }
+        ],
+        "matchProcessingBehavior": "Stop"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Cdn/profiles/ruleSets', parameters('frontDoorName'), 'dataregion')]"
+      ]
+    },
+    {
       "condition": "[variables('useAuthProxy')]",
       "type": "Microsoft.Cdn/profiles/afdEndpoints/routes",
       "apiVersion": "2024-02-01",
@@ -480,6 +626,7 @@
         "originGroup": {
           "id": "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-swa')]"
         },
+        "ruleSets": "[if(parameters('enableGeoRegionTag'), createArray(createObject('id', resourceId('Microsoft.Cdn/profiles/ruleSets', parameters('frontDoorName'), 'dataregion'))), createArray())]",
         "customDomains": "[variables('customDomainRefs')]",
         "supportedProtocols": [
           "Http",
@@ -500,6 +647,8 @@
         "[resourceId('Microsoft.Cdn/profiles', parameters('frontDoorName'))]",
         "domains",
         "[resourceId('Microsoft.Cdn/profiles/afdEndpoints', parameters('frontDoorName'), parameters('frontDoorEndpointName'))]",
+        "geoRules",
+        "[resourceId('Microsoft.Cdn/profiles/ruleSets', parameters('frontDoorName'), 'dataregion')]",
         "[resourceId('Microsoft.Cdn/profiles/originGroups', parameters('frontDoorName'), 'og-swa')]",
         "[resourceId('Microsoft.Cdn/profiles/originGroups/origins', parameters('frontDoorName'), 'og-swa', 'swa')]",
         "[resourceId('Microsoft.Cdn/profiles/afdEndpoints/routes', parameters('frontDoorName'), parameters('frontDoorEndpointName'), 'firebase-auth')]",
@@ -571,13 +720,13 @@
       "type": "Microsoft.OperationalInsights/workspaces",
       "apiVersion": "2023-09-01",
       "name": "[parameters('logWorkspaceName')]",
-      "location": "[parameters('location')]",
+      "location": "[parameters('dataLocation')]",
       "tags": "[parameters('tags')]",
       "properties": {
         "sku": {
           "name": "PerGB2018"
         },
-        "retentionInDays": 30
+        "retentionInDays": "[parameters('logRetentionDays')]"
       }
     },
     {
